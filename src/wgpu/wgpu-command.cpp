@@ -1336,25 +1336,40 @@ Result CommandQueueImpl::waitForSubmission(uint64_t id, uint64_t timeout)
 
     uint64_t startTime = getMonotonicTimeNs();
     uint64_t waitSlice = 0;
+    PollBackoff backoff;
     while (true)
     {
+        bool locked = false;
         {
-            std::lock_guard<std::mutex> lock(m_mutex);
-            SLANG_RETURN_ON_FAIL(updateLastFinishedID(waitSlice));
+            // Do not block on the mutex: waitOnHost() holds it until the whole queue is drained, which would
+            // ignore the timeout. If the mutex is busy, use the last known completed ID and try again later.
+            std::unique_lock<std::mutex> lock(m_mutex, std::try_to_lock);
+            locked = lock.owns_lock();
+            if (locked)
+                SLANG_RETURN_ON_FAIL(updateLastFinishedID(waitSlice));
             if (m_lastFinishedID >= id)
                 return SLANG_OK;
         }
 
-        waitSlice = kMaxWaitSliceNS;
+        uint64_t remaining = UINT64_MAX;
         if (timeout != kTimeoutInfinite)
         {
             uint64_t elapsed = getMonotonicTimeNs() - startTime;
             if (elapsed >= timeout)
                 return SLANG_E_TIME_OUT;
-            waitSlice = std::min(waitSlice, timeout - elapsed);
+            remaining = timeout - elapsed;
         }
-        // Give other threads a chance to take the mutex.
-        std::this_thread::yield();
+        waitSlice = std::min(kMaxWaitSliceNS, remaining);
+        if (locked)
+        {
+            // Give other threads a chance to take the mutex.
+            std::this_thread::yield();
+        }
+        else
+        {
+            // Another thread holds the mutex, possibly for a long time (waitOnHost()).
+            backoff.wait(remaining);
+        }
     }
 }
 

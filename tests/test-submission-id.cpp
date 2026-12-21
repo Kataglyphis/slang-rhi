@@ -182,6 +182,15 @@ GPU_TEST_CASE("submission-id-wait-on-host", ALL)
     REQUIRE_CALL(queue->getCompletedSubmissionId(&completedId));
     CHECK(completedId >= lastId);
     CHECK(queue->waitForSubmission(lastId, 0) == SLANG_OK);
+
+    // waitOnHost() must not use up submission IDs: the completed ID is one returned by submit().
+    REQUIRE_CALL(queue->waitOnHost());
+    REQUIRE_CALL(queue->getCompletedSubmissionId(&completedId));
+    CHECK(completedId == lastId);
+    uint64_t nextId = submitClear(queue, buffer);
+    REQUIRE_CALL(queue->waitOnHost());
+    REQUIRE_CALL(queue->getCompletedSubmissionId(&completedId));
+    CHECK(completedId == nextId);
 }
 
 // Waiting for a submission that was not made is an error, not a hang.

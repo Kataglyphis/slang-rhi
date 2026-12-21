@@ -16,6 +16,9 @@
 
 namespace rhi::metal {
 
+// Reports command buffer errors. The failure itself is reported by waitForSubmission() and waitOnHost(), so this
+// must not abort. The handler runs on a Metal thread, possibly after the device is destroyed, so it cannot use the
+// device's debug callback.
 static void addErrorHandler(MTL::CommandBuffer* commandBuffer)
 {
     commandBuffer->addCompletedHandler(^(MTL::CommandBuffer* cb) {
@@ -27,7 +30,6 @@ static void addErrorHandler(MTL::CommandBuffer* commandBuffer)
               "Metal command buffer error: %s\n",
               error ? error->localizedDescription()->utf8String() : "unknown"
           );
-          SLANG_RHI_ASSERT_FAILURE("Metal command buffer error");
       }
     });
 }
@@ -1256,6 +1258,9 @@ void CommandQueueImpl::waitAndReleaseCommandBuffers()
 void CommandQueueImpl::shutdown()
 {
     SLANG_RHI_ASSERT(m_commandBuffersInFlight.empty());
+    // All command buffers have completed in waitAndReleaseCommandBuffers(), also those that failed without
+    // signaling the tracking event, so no resource is in use by the GPU anymore.
+    m_lastFinishedID = m_lastSubmittedID;
     executeDeferredDeletes();
     SLANG_RHI_ASSERT(m_deferredDeleteQueue.empty());
     m_commandQueue.reset();
@@ -1412,20 +1417,39 @@ Result CommandQueueImpl::submit(const SubmitDesc& desc, uint64_t* outSubmissionI
 
     // If there are any wait fences, encode them to a new command buffer.
     // Metal ensures that command buffers are executed in the order they are committed.
+    MTL::CommandBuffer* waitCommandBuffer = nullptr;
     if (desc.waitFenceCount > 0)
     {
-        MTL::CommandBuffer* commandBuffer = m_commandQueue->commandBuffer();
-        if (!commandBuffer)
+        waitCommandBuffer = m_commandQueue->commandBuffer();
+        if (!waitCommandBuffer)
         {
             return SLANG_FAIL;
         }
         for (uint32_t i = 0; i < desc.waitFenceCount; ++i)
         {
             FenceImpl* fence = checked_cast<FenceImpl*>(desc.waitFences[i]);
-            commandBuffer->encodeWait(fence->m_event.get(), desc.waitFenceValues[i]);
+            waitCommandBuffer->encodeWait(fence->m_event.get(), desc.waitFenceValues[i]);
         }
-        addErrorHandler(commandBuffer);
-        commandBuffer->commit();
+    }
+
+    // If no command buffers are passed, we still submit a command buffer to signal the fences and tracking event.
+    // The waits and signals go into the same command buffer, which is created before anything is committed, so that
+    // a failed submit does not leave a pending fence wait behind.
+    MTL::CommandBuffer* signalCommandBuffer = nullptr;
+    if (desc.commandBufferCount == 0)
+    {
+        signalCommandBuffer = waitCommandBuffer ? waitCommandBuffer : m_commandQueue->commandBuffer();
+        if (!signalCommandBuffer)
+        {
+            return SLANG_FAIL;
+        }
+        waitCommandBuffer = nullptr;
+    }
+
+    if (waitCommandBuffer)
+    {
+        addErrorHandler(waitCommandBuffer);
+        waitCommandBuffer->commit();
     }
 
     // Commit any pending residency set changes.
@@ -1472,23 +1496,17 @@ Result CommandQueueImpl::submit(const SubmitDesc& desc, uint64_t* outSubmissionI
         commandBuffer->m_commandBuffer->commit();
     }
 
-    // If no command buffers are passed, we still submit a command buffer to signal the fences and tracking event.
-    if (desc.commandBufferCount == 0)
+    if (signalCommandBuffer)
     {
-        MTL::CommandBuffer* commandBuffer = m_commandQueue->commandBuffer();
-        if (!commandBuffer)
-        {
-            return SLANG_FAIL;
-        }
         for (uint32_t i = 0; i < desc.signalFenceCount; ++i)
         {
             FenceImpl* fence = checked_cast<FenceImpl*>(desc.signalFences[i]);
-            commandBuffer->encodeSignalEvent(fence->m_event.get(), desc.signalFenceValues[i]);
+            signalCommandBuffer->encodeSignalEvent(fence->m_event.get(), desc.signalFenceValues[i]);
         }
-        commandBuffer->encodeSignalEvent(m_trackingEvent.get(), submissionID);
-        addTrackingHandler(commandBuffer, submissionID);
-        addErrorHandler(commandBuffer);
-        commandBuffer->commit();
+        signalCommandBuffer->encodeSignalEvent(m_trackingEvent.get(), submissionID);
+        addTrackingHandler(signalCommandBuffer, submissionID);
+        addErrorHandler(signalCommandBuffer);
+        signalCommandBuffer->commit();
     }
 
     m_lastSubmittedID = submissionID;

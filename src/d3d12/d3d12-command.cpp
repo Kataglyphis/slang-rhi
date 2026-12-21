@@ -2057,6 +2057,10 @@ Result CommandQueueImpl::init(uint32_t queueIndex)
         m_d3dDevice->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(m_trackingFence.writeRef())),
         m_device
     );
+    SLANG_D3D_RETURN_ON_FAIL_REPORT(
+        m_d3dDevice->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(m_waitFence.writeRef())),
+        m_device
+    );
     m_globalWaitHandle =
         CreateEventEx(nullptr, nullptr, CREATE_EVENT_INITIAL_SET | CREATE_EVENT_MANUAL_RESET, EVENT_ALL_ACCESS);
 
@@ -2313,11 +2317,13 @@ Result CommandQueueImpl::waitForSubmission(uint64_t id, uint64_t timeout)
 Result CommandQueueImpl::waitOnHost()
 {
     DeviceImpl* device = getDevice<DeviceImpl>();
-    // Signal a new ID, so that work not submitted through submit() is waited for as well.
-    const uint64_t waitID = ++m_lastSubmittedID;
-    SLANG_D3D_RETURN_ON_FAIL_REPORT(m_d3dQueue->Signal(m_trackingFence.get(), waitID), m_device);
+    // Signal a separate fence, so that work not submitted through submit() is waited for as well,
+    // without reporting a submission ID that was never returned by submit().
+    // The queue executes in order, so all earlier signals of the tracking fence are complete as well.
+    const uint64_t waitValue = ++m_lastWaitValue;
+    SLANG_D3D_RETURN_ON_FAIL_REPORT(m_d3dQueue->Signal(m_waitFence.get(), waitValue), m_device);
     ResetEvent(m_globalWaitHandle);
-    SLANG_D3D_RETURN_ON_FAIL_REPORT(m_trackingFence->SetEventOnCompletion(waitID, m_globalWaitHandle), m_device);
+    SLANG_D3D_RETURN_ON_FAIL_REPORT(m_waitFence->SetEventOnCompletion(waitValue, m_globalWaitHandle), m_device);
     WaitForSingleObject(m_globalWaitHandle, INFINITE);
     device->flushValidationMessages();
     retireCommandBuffers();

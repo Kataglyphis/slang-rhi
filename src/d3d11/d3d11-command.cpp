@@ -1057,8 +1057,11 @@ Result CommandQueueImpl::waitForSubmission(uint64_t id, uint64_t timeout)
         timeout,
         [&](bool& done)
         {
-            std::lock_guard<std::mutex> lock(m_mutex);
-            SLANG_RETURN_ON_FAIL(updateLastFinishedID());
+            // Do not block on the mutex: waitOnHost() holds it until the whole queue is drained, which would
+            // ignore the timeout. If the mutex is busy, use the last known completed ID and poll again later.
+            std::unique_lock<std::mutex> lock(m_mutex, std::try_to_lock);
+            if (lock.owns_lock())
+                SLANG_RETURN_ON_FAIL(updateLastFinishedID());
             done = m_lastFinishedID >= id;
             return SLANG_OK;
         }

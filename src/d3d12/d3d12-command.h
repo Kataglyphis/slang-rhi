@@ -16,11 +16,16 @@ class CommandQueueImpl : public CommandQueue
 public:
     ComPtr<ID3D12Device> m_d3dDevice;
     ComPtr<ID3D12CommandQueue> m_d3dQueue;
+    /// Signaled with the submission ID by submit().
     ComPtr<ID3D12Fence> m_trackingFence;
+    /// Signaled by waitOnHost(), so that waiting also covers work not submitted through submit()
+    /// without using up a submission ID.
+    ComPtr<ID3D12Fence> m_waitFence;
+    uint64_t m_lastWaitValue = 0;
     HANDLE m_globalWaitHandle;
     uint32_t m_queueIndex = 0;
 
-    // Written by submit() and waitOnHost() only, read from any thread.
+    // Written by submit() only, read from any thread.
     std::atomic<uint64_t> m_lastSubmittedID{0};
     uint64_t m_lastFinishedID = 0;
 
